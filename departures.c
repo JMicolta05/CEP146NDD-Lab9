@@ -237,8 +237,13 @@ static void display_board(void)
            W_COUNT, "Arriving In",
            W_STAT,  "Status");
 
-    /* Thin underline under column headers using spaces + underline attr */
-    printf("\n");
+    /* Separator line between column headers and data rows */
+    {
+        int k;
+        printf(FG_DIM);
+        for (k = 0; k < ROW_W; k++) printf("─");
+        printf("\n" RST);
+    }
 
     /* ── Data rows ───────────────────────────────────────────────── */
     for (int i = 0; i < num_routes; i++) {
