@@ -3,6 +3,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <termios.h>
+#include <signal.h>
+#include <sys/select.h>
 
 /* ── Limits ──────────────────────────────────────────────────────────── */
 #define MAX_ROUTES      50
@@ -19,21 +22,23 @@
 #define BG_BLK  "\033[40m"
 #define BG_RED  "\033[41m"
 #define FG_WHT  "\033[97m"
-#define FG_AMB  "\033[93m"   /* amber  – clock / delayed status      */
-#define FG_GRN  "\033[92m"   /* green  – on time / arriving          */
-#define FG_RED  "\033[91m"   /* TTC red – branding / out of service  */
-#define FG_DIM  "\033[2;37m" /* dim grey – column headers            */
+#define FG_AMB  "\033[93m"
+#define FG_GRN  "\033[92m"
+#define FG_RED  "\033[91m"
+#define FG_DIM  "\033[2;37m"
+#define FG_CYN  "\033[96m"
 
-/* ── Operational status codes (stored in Route.status) ──────────────── */
-#define ST_ON_TIME       "ON_TIME"
-#define ST_DELAYED       "DELAYED"
-#define ST_OUT_OF_SVC    "OUT_OF_SERVICE"
+/* ── Operational status codes ────────────────────────────────────────── */
+#define ST_ON_TIME    "ON_TIME"
+#define ST_DELAYED    "DELAYED"
+#define ST_OUT_OF_SVC "OUT_OF_SERVICE"
 
-/* ── Board column widths (content chars, 2-space gaps between columns) ─
- *
- *  Row: [2sp] W_SCHED [2sp] W_DEST [2sp] W_COUNT [2sp] W_STAT
- *  Total = 2+10+2+26+2+20+2+16 = 80
- */
+/* ── Direction codes ─────────────────────────────────────────────────── */
+#define DIR_BOTH  0
+#define DIR_EAST  1
+#define DIR_WEST  2
+
+/* ── Board column widths ─────────────────────────────────────────────── */
 #define W_SCHED  10
 #define W_DEST   26
 #define W_COUNT  20
@@ -49,7 +54,8 @@ typedef struct {
 typedef struct {
     char          number[MAX_NUM_LEN];
     char          name[MAX_NAME_LEN];
-    char          status[MAX_STATUS_LEN];  /* ST_ON_TIME / DELAYED / OUT_OF_SVC */
+    char          status[MAX_STATUS_LEN];
+    int           direction;               /* DIR_BOTH / DIR_EAST / DIR_WEST */
     DepartureTime times[MAX_TIMES];
     int           num_times;
 } Route;
@@ -57,8 +63,38 @@ typedef struct {
 static Route routes[MAX_ROUTES];
 static int   num_routes = 0;
 
-/* ── Time helpers ────────────────────────────────────────────────────── */
+/* ── Terminal raw-mode helpers ───────────────────────────────────────── */
+static struct termios orig_termios;
 
+static void restore_terminal(void)
+{
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
+    printf("\033[?25h" RST "\n");   /* show cursor, reset colours */
+    fflush(stdout);
+}
+
+static void handle_sigint(int sig)
+{
+    (void)sig;
+    restore_terminal();
+    exit(0);
+}
+
+static void enable_raw_mode(void)
+{
+    struct termios raw;
+    tcgetattr(STDIN_FILENO, &orig_termios);
+    atexit(restore_terminal);
+    signal(SIGINT, handle_sigint);
+
+    raw = orig_termios;
+    raw.c_lflag &= ~(unsigned)(ICANON | ECHO);
+    raw.c_cc[VMIN]  = 0;
+    raw.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+}
+
+/* ── Time helpers ────────────────────────────────────────────────────── */
 static int current_minutes(void)
 {
     time_t    now = time(NULL);
@@ -66,19 +102,12 @@ static int current_minutes(void)
     return t->tm_hour * 60 + t->tm_min;
 }
 
-/*
- * Returns minutes until the next scheduled departure for a route and
- * writes the actual scheduled time into *out_h / *out_m.
- * Returns -1 if no times are defined.
- */
 static int next_departure(const Route *route, int *out_h, int *out_m)
 {
     *out_h = -1;  *out_m = -1;
-    if (route->num_times == 0)
-        return -1;
+    if (route->num_times == 0) return -1;
 
-    int now      = current_minutes();
-    int min_wait = -1;
+    int now = current_minutes(), min_wait = -1;
 
     for (int i = 0; i < route->num_times; i++) {
         int dep  = route->times[i].hour * 60 + route->times[i].minute;
@@ -96,18 +125,12 @@ static int next_departure(const Route *route, int *out_h, int *out_m)
 
 /* ── File loader ─────────────────────────────────────────────────────────
  *
- * File format – one route per line:
- *   <number> <name> [STATUS] <HH:MM> [<HH:MM> ...]
+ * Format – one route per line:
+ *   <number> <name> [STATUS] [DIRECTION] <HH:MM> [<HH:MM> ...]
  *
- * STATUS is optional and must appear before the first time.
- * Recognised values: DELAYED  OUT_OF_SERVICE
- * If omitted the route defaults to ON_TIME.
+ * STATUS keywords   : DELAYED  OUT_OF_SERVICE
+ * DIRECTION keywords: EAST  WEST   (omit = shown in both views)
  * Lines beginning with '#' and blank lines are ignored.
- *
- * Examples:
- *   501 Queen             08:00 08:15 08:30
- *   502 Spadina  DELAYED  08:05 08:25 08:45
- *   503 Kingston OUT_OF_SERVICE
  */
 static int load_routes(const char *filename)
 {
@@ -127,47 +150,40 @@ static int load_routes(const char *filename)
             continue;
 
         Route *r = &routes[num_routes];
-        r->num_times = 0;
+        r->num_times  = 0;
+        r->direction  = DIR_BOTH;
         strncpy(r->status, ST_ON_TIME, MAX_STATUS_LEN - 1);
         r->status[MAX_STATUS_LEN - 1] = '\0';
 
-        /* Token 1: route number */
         char *token = strtok(line, " \t");
         if (!token) continue;
         strncpy(r->number, token, MAX_NUM_LEN - 1);
         r->number[MAX_NUM_LEN - 1] = '\0';
 
-        /* Token 2: route name */
         token = strtok(NULL, " \t");
         if (!token) continue;
         strncpy(r->name, token, MAX_NAME_LEN - 1);
         r->name[MAX_NAME_LEN - 1] = '\0';
 
-        /* Remaining tokens: optional STATUS keyword, then HH:MM times */
         while ((token = strtok(NULL, " \t\r\n")) != NULL) {
             int h, m;
-
-            /* Check for status keyword first */
             if (strcmp(token, "DELAYED") == 0) {
                 strncpy(r->status, ST_DELAYED, MAX_STATUS_LEN - 1);
-                continue;
-            }
-            if (strcmp(token, "OUT_OF_SERVICE") == 0) {
+            } else if (strcmp(token, "OUT_OF_SERVICE") == 0) {
                 strncpy(r->status, ST_OUT_OF_SVC, MAX_STATUS_LEN - 1);
-                continue;
-            }
-
-            /* Otherwise try to parse as HH:MM departure time */
-            if (r->num_times < MAX_TIMES &&
-                sscanf(token, "%d:%d", &h, &m) == 2 &&
-                h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+            } else if (strcmp(token, "EAST") == 0) {
+                r->direction = DIR_EAST;
+            } else if (strcmp(token, "WEST") == 0) {
+                r->direction = DIR_WEST;
+            } else if (r->num_times < MAX_TIMES &&
+                       sscanf(token, "%d:%d", &h, &m) == 2 &&
+                       h >= 0 && h <= 23 && m >= 0 && m <= 59) {
                 r->times[r->num_times].hour   = h;
                 r->times[r->num_times].minute = m;
                 r->num_times++;
             }
         }
 
-        /* Accept routes with times OR routes marked OUT_OF_SERVICE (no times) */
         if (r->num_times > 0 || strcmp(r->status, ST_OUT_OF_SVC) == 0)
             num_routes++;
     }
@@ -178,9 +194,8 @@ static int load_routes(const char *filename)
 
 /* ── Board rendering ─────────────────────────────────────────────────── */
 
-static void display_board(void)
+static void display_board(int current_dir)
 {
-    /* Clear screen, cursor home, hide cursor, black background */
     printf("\033[2J\033[H\033[?25l" BG_BLK);
 
     time_t    now = time(NULL);
@@ -190,23 +205,32 @@ static void display_board(void)
         "Thursday","Friday","Saturday"
     };
 
-    /* Pre-compute next departure info and sort ascending by wait time */
+    /* Build a filtered list of routes matching the current direction */
+    int visible[MAX_ROUTES], nvis = 0;
+    for (int i = 0; i < num_routes; i++) {
+        if (routes[i].direction == DIR_BOTH ||
+            routes[i].direction == current_dir)
+            visible[nvis++] = i;
+    }
+
+    /* Pre-compute departure info for visible routes */
     int wait[MAX_ROUTES], dep_h[MAX_ROUTES], dep_m[MAX_ROUTES];
     int order[MAX_ROUTES];
 
-    for (int i = 0; i < num_routes; i++) {
+    for (int i = 0; i < nvis; i++) {
+        int idx = visible[i];
         order[i] = i;
-        if (strcmp(routes[i].status, ST_OUT_OF_SVC) == 0) {
+        if (strcmp(routes[idx].status, ST_OUT_OF_SVC) == 0) {
             wait[i] = 99999;
             dep_h[i] = dep_m[i] = -1;
         } else {
-            wait[i] = next_departure(&routes[i], &dep_h[i], &dep_m[i]);
+            wait[i] = next_departure(&routes[idx], &dep_h[i], &dep_m[i]);
             if (wait[i] < 0) wait[i] = 99999;
         }
     }
 
-    /* Insertion sort by wait (out-of-service routes go to the bottom) */
-    for (int i = 1; i < num_routes; i++) {
+    /* Insertion sort ascending by wait (out-of-service to bottom) */
+    for (int i = 1; i < nvis; i++) {
         int tmp = order[i], j = i - 1;
         while (j >= 0 && wait[order[j]] > wait[tmp]) {
             order[j + 1] = order[j];
@@ -218,44 +242,54 @@ static void display_board(void)
     /* ── Header ──────────────────────────────────────────────────── */
     {
         const char *label = "  TTC | Departures | Departs";
-        char        clk[32];
+        const char *dir_label = (current_dir == DIR_EAST)
+                                ? "  Eastbound >"
+                                : "<  Westbound";
+        char clk[32];
         snprintf(clk, sizeof(clk), "%s  %02d:%02d:%02d",
                  days[t->tm_wday], t->tm_hour, t->tm_min, t->tm_sec);
 
-        int gap = ROW_W - (int)strlen(label) - (int)strlen(clk);
-        if (gap < 1) gap = 1;
+        int used = (int)strlen(label) + (int)strlen(dir_label) + (int)strlen(clk);
+        int gap1 = (ROW_W - used) / 2;
+        int gap2 = ROW_W - used - gap1;
+        if (gap1 < 1) gap1 = 1;
+        if (gap2 < 1) gap2 = 1;
 
-        printf(BOLD FG_RED "%s" RST "%*s" BOLD FG_AMB "%s" RST "\n",
-               label, gap, "", clk);
+        printf(BOLD FG_RED  "%s" RST
+               "%*s"
+               BOLD FG_CYN  "%s" RST
+               "%*s"
+               BOLD FG_AMB  "%s" RST "\n",
+               label, gap1, "", dir_label, gap2, "", clk);
     }
 
     /* ── Column headers ──────────────────────────────────────────── */
-    printf(FG_DIM
-           "  %-*s  %-*s  %-*s  %-*s\n" RST,
+    printf(FG_DIM "  %-*s  %-*s  %-*s  %-*s\n" RST,
            W_SCHED, "Scheduled",
            W_DEST,  "To",
            W_COUNT, "Arriving In",
            W_STAT,  "Status");
 
-    /* Separator line between column headers and data rows */
+    /* ── Thick separator (double-line) ───────────────────────────── */
     {
         int k;
         printf(FG_DIM);
-        for (k = 0; k < ROW_W; k++) printf("─");
+        for (k = 0; k < ROW_W; k++) printf("═");
         printf("\n" RST);
     }
 
     /* ── Data rows ───────────────────────────────────────────────── */
-    for (int i = 0; i < num_routes; i++) {
-        int idx = order[i];
-        int w   = wait[idx];
-        int dh  = dep_h[idx];
-        int dm  = dep_m[idx];
+    for (int i = 0; i < nvis; i++) {
+        int oi  = order[i];
+        int idx = visible[oi];
+        int w   = wait[oi];
+        int dh  = dep_h[oi];
+        int dm  = dep_m[oi];
 
         int out_of_svc = (strcmp(routes[idx].status, ST_OUT_OF_SVC) == 0);
         int delayed    = (strcmp(routes[idx].status, ST_DELAYED)    == 0);
 
-        /* ---- Scheduled time ---- */
+        /* Scheduled time */
         char sched[16];
         if (out_of_svc || w >= 99999)
             snprintf(sched, sizeof(sched), "   --:--  ");
@@ -270,30 +304,26 @@ static void display_board(void)
 
         printf("%s%-*s" RST, time_col, W_SCHED, sched);
 
-        /* ---- Destination with route badge ---- */
+        /* Route badge + destination */
         {
             char badge[MAX_NUM_LEN + 4];
             snprintf(badge, sizeof(badge), " %s ", routes[idx].number);
             int blen       = (int)strlen(badge);
             int name_col_w = W_DEST - blen - 1;
-
             const char *badge_bg = out_of_svc ? "\033[2;41m" : BG_RED;
             const char *name_col = out_of_svc ? FG_DIM : FG_WHT;
 
-            printf("  "
-                   "%s" FG_WHT "%s" RST
+            printf("  %s" FG_WHT "%s" RST
                    "%s %-*s" RST,
                    badge_bg, badge,
-                   name_col,
-                   name_col_w > 0 ? name_col_w : 0,
+                   name_col, name_col_w > 0 ? name_col_w : 0,
                    routes[idx].name);
         }
 
-        /* ---- Arriving In countdown ---- */
+        /* Arriving In countdown */
         {
             char buf[32];
             const char *cnt_col;
-
             if (out_of_svc) {
                 snprintf(buf, sizeof(buf), "  --");
                 cnt_col = FG_DIM;
@@ -310,15 +340,12 @@ static void display_board(void)
                 snprintf(buf, sizeof(buf), "  --");
                 cnt_col = FG_DIM;
             }
-
             printf("  %s%-*s" RST, cnt_col, W_COUNT, buf);
         }
 
-        /* ---- Status column ---- */
+        /* Status */
         {
-            const char *status_text;
-            const char *status_col;
-
+            const char *status_text, *status_col;
             if (out_of_svc) {
                 status_text = " Out of Service";
                 status_col  = FG_RED;
@@ -335,18 +362,13 @@ static void display_board(void)
                 status_text = " On Time";
                 status_col  = FG_GRN;
             }
-
             printf("  %s%-*s" RST "\n", status_col, W_STAT, status_text);
         }
     }
 
-    /* ── Footer ──────────────────────────────────────────────────── */
+    /* ── Footer / key hints ──────────────────────────────────────── */
     printf("\n");
-    {
-        const char *hint = "Press Ctrl+C to exit";
-        int pad = (ROW_W - (int)strlen(hint)) / 2;
-        printf(FG_DIM "%*s%s\n" RST, pad, "", hint);
-    }
+    printf(FG_DIM "  [x] Westbound   [c] Eastbound   [q] Quit\n" RST);
 
     fflush(stdout);
 }
@@ -365,13 +387,32 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    printf("Loaded %d route(s) from '%s'. Starting board...\n",
-           loaded, filename);
+    printf("Loaded %d route(s). Starting board...\n", loaded);
     sleep(1);
 
+    enable_raw_mode();
+
+    int current_dir = DIR_EAST;   /* default: Eastbound */
+
     while (1) {
-        display_board();
-        sleep(1);
+        display_board(current_dir);
+
+        /* Wait up to 1 second for a keypress, then refresh */
+        fd_set fds;
+        struct timeval tv;
+        tv.tv_sec  = 1;
+        tv.tv_usec = 0;
+        FD_ZERO(&fds);
+        FD_SET(STDIN_FILENO, &fds);
+
+        if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) > 0) {
+            char ch = 0;
+            if (read(STDIN_FILENO, &ch, 1) == 1) {
+                if      (ch == 'x' || ch == 'X') current_dir = DIR_WEST;
+                else if (ch == 'c' || ch == 'C') current_dir = DIR_EAST;
+                else if (ch == 'q' || ch == 'Q') break;
+            }
+        }
     }
 
     return EXIT_SUCCESS;
