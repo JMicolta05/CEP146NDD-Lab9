@@ -179,9 +179,9 @@ static void print_rule(const char *l, const char *m, const char *r,
 static void print_dots(void)
 {
     int i;
-    printf(FG_DIM "║");
-    for (i = 0; i < W_INNER; i++) printf(".");
-    printf("║\n" RST);
+    printf(FG_DIM);
+    for (i = 0; i < W_FULL; i++) printf(".");
+    printf("\n" RST);
 }
 
 /* Clears the screen and redraws the full TTC-style departures board */
@@ -217,45 +217,33 @@ static void display_board(void)
         order[j + 1] = tmp;
     }
 
-    /* ── Top border ─────────────────────────────────────────────── */
-    printf(FG_RED BOLD);
-    print_rule("╔", "╦", "╗", "═");
-    printf(RST);
+    /* Total row width (no borders): 2 + W_SCHED + 2 + W_DEST + 2 + W_COUNT */
+    #define ROW_W (2 + W_SCHED + 2 + W_DEST + 2 + W_COUNT)
 
     /* ── Header: "TTC | Departures" left  +  live clock right ───── */
     {
-        /* The header spans the full inner width (W_INNER+2 content chars
-           between the outer ║ borders).                              */
-        const char *label  = "  TTC | Departures | Departs";
+        const char *label = "  TTC | Departures | Departs";
         char        clock[24];
-        snprintf(clock, sizeof(clock), "%s  %02d:%02d:%02d  ",
+        snprintf(clock, sizeof(clock), "%s  %02d:%02d:%02d",
                  days[t->tm_wday], t->tm_hour, t->tm_min, t->tm_sec);
 
         int llen = (int)strlen(label);
         int clen = (int)strlen(clock);
-        int gap  = W_INNER - llen - clen;
+        int gap  = ROW_W - llen - clen;
         if (gap < 1) gap = 1;
 
-        printf("║"
-               BOLD FG_RED  "%s" RST
-               BG_BLK "%*s"
-               BOLD FG_AMB  "%s" RST
-               "║\n",
+        printf(BOLD FG_RED "%s" RST
+               "%*s"
+               BOLD FG_AMB "%s" RST "\n",
                label, gap, "", clock);
     }
 
-    /* ── Column header separator ─────────────────────────────────── */
-    printf(FG_DIM);
-    print_rule("╠", "╬", "╣", "═");
-    printf(RST);
-
-    /* Column headers – dim/muted, matching the reference image */
-    printf("║" FG_DIM " %-*s" RST
-           "║" FG_DIM " %-*s" RST
-           "║" FG_DIM " %-*s" RST "║\n",
-           W_SCHED - 1, "Scheduled",
-           W_DEST  - 1, "To",
-           W_COUNT - 1, "Arriving In");
+    /* ── Column headers ──────────────────────────────────────────── */
+    printf(FG_DIM
+           "  %-*s  %-*s  %-*s\n" RST,
+           W_SCHED, "Scheduled",
+           W_DEST,  "To",
+           W_COUNT, "Arriving In");
 
     print_dots();
 
@@ -266,40 +254,34 @@ static void display_board(void)
         int dh  = dep_h[idx];
         int dm  = dep_m[idx];
 
-        /* ---- Scheduled time cell ---- */
+        /* ---- Scheduled time cell (2 spaces indent) ---- */
         char sched[16];
         if (w >= 99999)
             snprintf(sched, sizeof(sched), "   --:--  ");
         else
             snprintf(sched, sizeof(sched), "   %02d:%02d  ", dh, dm);
 
-        /* Time colour: green if very close, amber otherwise */
         const char *time_col = (w <= 2 && w >= 0) ? BOLD FG_GRN
                                                     : BOLD FG_WHT;
 
-        printf("║%s%-*s" RST, time_col, W_SCHED, sched);
+        printf("%s%-*s" RST, time_col, W_SCHED, sched);
 
-        /* ---- Destination cell: [RED BADGE route#] name ---- */
+        /* ---- Destination cell (2-space gap, red badge + name) ---- */
         {
-            /* Badge text: " 501 "  (space + number + space) */
             char badge[MAX_NUM_LEN + 4];
             snprintf(badge, sizeof(badge), " %s ", routes[idx].number);
-            int blen = (int)strlen(badge);
-
-            /* Visual content of this cell = 1 + blen + 1 + name_padded
-               = 1 + blen + (W_DEST - blen - 1)  = W_DEST  ✓          */
+            int blen       = (int)strlen(badge);
             int name_col_w = W_DEST - blen - 1;
 
-            printf("║"
-                   " "                          /* 1 leading space */
-                   BG_RED FG_WHT "%s" RST       /* coloured badge  */
-                   FG_WHT " %-*s" RST,          /* space + name    */
+            printf("  "                        /* 2-space column gap  */
+                   BG_RED FG_WHT "%s" RST      /* coloured badge      */
+                   FG_WHT " %-*s" RST,         /* space + name padded */
                    badge,
                    name_col_w > 0 ? name_col_w : 0,
                    routes[idx].name);
         }
 
-        /* ---- Arriving-In countdown cell ---- */
+        /* ---- Arriving-In countdown cell (2-space gap) ---- */
         {
             char buf[32];
             const char *cnt_col;
@@ -318,7 +300,7 @@ static void display_board(void)
                 cnt_col = (w <= 5) ? BOLD FG_GRN : FG_WHT;
             }
 
-            printf("║%s%-*s" RST "║\n", cnt_col, W_COUNT, buf);
+            printf("  %s%-*s" RST "\n", cnt_col, W_COUNT, buf);
         }
 
         /* Dotted divider between rows (not after the last one) */
@@ -326,17 +308,14 @@ static void display_board(void)
             print_dots();
     }
 
-    /* ── Bottom border ───────────────────────────────────────────── */
-    printf(FG_RED BOLD);
-    print_rule("╚", "╩", "╝", "═");
-    printf(RST);
-
-    /* Footer hint */
+    /* ── Footer hint ─────────────────────────────────────────────── */
     {
         const char *hint = "Press Ctrl+C to exit";
-        int pad = (W_FULL - (int)strlen(hint)) / 2;
+        int pad = (ROW_W - (int)strlen(hint)) / 2;
         printf(FG_DIM "%*s%s\n" RST, pad, "", hint);
     }
+
+    #undef ROW_W
 
     fflush(stdout);
 }
