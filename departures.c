@@ -4,39 +4,46 @@
 #include <time.h>
 #include <unistd.h>
 
-/* ── Limits ────────────────────────────────────────────────────────────── */
+/* ── Limits ──────────────────────────────────────────────────────────── */
 #define MAX_ROUTES   50
 #define MAX_TIMES    100
 #define MAX_NAME_LEN 64
 #define MAX_NUM_LEN  16
 #define LINE_BUF     4096
 
-/* ── ANSI colour / style macros ─────────────────────────────────────────
-   Kept separate from content so printf column-widths count only printable
-   characters.                                                             */
-#define RST      "\033[0m"
-#define BOLD     "\033[1m"
-#define DIM      "\033[2m"
-#define BLINK    "\033[5m"
-#define BG_BLK   "\033[40m"
-#define FG_WHT   "\033[97m"
-#define FG_YLW   "\033[93m"
-#define FG_GRN   "\033[92m"
-#define FG_CYN   "\033[96m"
-#define FG_RED   "\033[91m"
-#define FG_DIM   "\033[2;37m"
+/* ── ANSI colour / style macros ──────────────────────────────────────────
+   Kept separate from content strings so printf column widths only count
+   printable characters.
+   TTC brand palette:
+     - TTC Red  →  bright red  (91)
+     - Amber    →  bright yellow (93)   [used for live clock]
+     - White    →  bright white (97)    [destination text]
+     - Green    →  bright green (92)    [imminent arrivals]
+     - Dim grey →  dim white (2;37)     [column headers / separators]  */
+#define RST     "\033[0m"
+#define BOLD    "\033[1m"
+#define DIM     "\033[2m"
+#define BLINK   "\033[5m"
+#define BG_BLK  "\033[40m"
+#define BG_RED  "\033[41m"
+#define FG_WHT  "\033[97m"
+#define FG_AMB  "\033[93m"   /* amber  – clock / scheduled times */
+#define FG_GRN  "\033[92m"   /* green  – boarding / arriving     */
+#define FG_RED  "\033[91m"   /* TTC red – branding               */
+#define FG_DIM  "\033[2;37m" /* dim grey – headers / dots        */
 
-/* ── Board column widths (content chars, not counting border glyphs) ────
+/* ── Board column content widths (not counting the border ║ chars) ─────
  *
- *  Full row:  ║ W_TIME ║ W_DEST ║ W_STAT ║  = 1+12+1+36+1+15+1 = 67 chars
+ *  Row visual:  ║ W_SCHED ║ W_DEST ║ W_COUNT ║
+ *  Full width = 1 + W_SCHED + 1 + W_DEST + 1 + W_COUNT + 1 = 74
  */
-#define W_TIME  12
-#define W_DEST  36
-#define W_STAT  22
-#define W_INNER (W_TIME + W_DEST + W_STAT + 2)   /* 65 – separators only */
-#define W_FULL  (W_INNER + 2)                     /* 67 – outer borders  */
+#define W_SCHED  10
+#define W_DEST   36
+#define W_COUNT  24
+#define W_INNER  (W_SCHED + W_DEST + W_COUNT + 2)  /* 72  */
+#define W_FULL   (W_INNER + 2)                      /* 74  */
 
-/* ── Data structures ──────────────────────────────────────────────────── */
+/* ── Data structures ─────────────────────────────────────────────────── */
 typedef struct {
     int hour;
     int minute;
@@ -52,7 +59,7 @@ typedef struct {
 static Route routes[MAX_ROUTES];
 static int   num_routes = 0;
 
-/* ── Time helpers ─────────────────────────────────────────────────────── */
+/* ── Time helpers ────────────────────────────────────────────────────── */
 
 /* Wall-clock minutes since midnight */
 static int current_minutes(void)
@@ -64,10 +71,8 @@ static int current_minutes(void)
 
 /*
  * Finds the next scheduled departure for a route.
- *
- * Writes the actual departure hour and minute into *out_h / *out_m.
- * Returns the number of minutes until that departure (wraps midnight),
- * or -1 if the route has no times defined.
+ * Writes the actual scheduled hour/minute into *out_h / *out_m.
+ * Returns minutes until that departure (midnight-wrapping), or -1 if none.
  */
 static int next_departure(const Route *route, int *out_h, int *out_m)
 {
@@ -83,10 +88,7 @@ static int next_departure(const Route *route, int *out_h, int *out_m)
     for (int i = 0; i < route->num_times; i++) {
         int dep  = route->times[i].hour * 60 + route->times[i].minute;
         int wait = dep - now;
-
-        /* Already passed today → treat as tomorrow */
-        if (wait < 0)
-            wait += 24 * 60;
+        if (wait < 0) wait += 24 * 60;   /* already passed → tomorrow */
 
         if (min_wait == -1 || wait < min_wait) {
             min_wait = wait;
@@ -98,12 +100,12 @@ static int next_departure(const Route *route, int *out_h, int *out_m)
     return min_wait;
 }
 
-/* ── File loader ──────────────────────────────────────────────────────────
+/* ── File loader ─────────────────────────────────────────────────────────
  *
- * Format – one route per line:
+ * File format – one route per line:
  *   <route_number> <route_name> <HH:MM> [<HH:MM> ...]
  *
- * '#' lines and blank lines are ignored.
+ * Lines beginning with '#' and blank lines are ignored.
  */
 static int load_routes(const char *filename)
 {
@@ -154,65 +156,60 @@ static int load_routes(const char *filename)
     return num_routes;
 }
 
-/* ── Board rendering ──────────────────────────────────────────────────── */
+/* ── Board rendering ─────────────────────────────────────────────────── */
 
-/* Solid horizontal rule (double-line box-drawing) */
+/*
+ * Horizontal rule with double-line box-drawing characters.
+ * Spans all three columns.
+ */
 static void print_rule(const char *l, const char *m, const char *r,
                         const char *fill)
 {
     int i;
     printf("%s", l);
-    for (i = 0; i < W_TIME; i++) printf("%s", fill);
+    for (i = 0; i < W_SCHED; i++) printf("%s", fill);
     printf("%s", m);
-    for (i = 0; i < W_DEST; i++) printf("%s", fill);
+    for (i = 0; i < W_DEST;  i++) printf("%s", fill);
     printf("%s", m);
-    for (i = 0; i < W_STAT; i++) printf("%s", fill);
+    for (i = 0; i < W_COUNT; i++) printf("%s", fill);
     printf("%s\n", r);
 }
 
-/* Dotted separator row – matches the style in real departure boards */
+/* Dotted row separator – mimics the style of real transit LCD boards */
 static void print_dots(void)
 {
     int i;
     printf(FG_DIM "║");
-    for (i = 0; i < W_INNER + 2; i++) printf(".");
+    for (i = 0; i < W_INNER; i++) printf(".");
     printf("║\n" RST);
 }
 
-/* Full-width centred text inside the outer border */
-static void print_centred(const char *colour, const char *text)
-{
-    int len   = (int)strlen(text);
-    int pad_l = (W_INNER - len) / 2;
-    int pad_r =  W_INNER - len - pad_l;
-    printf("║%s%*s%s%*s" RST "║\n", colour, pad_l, "", text, pad_r, "");
-}
-
-/* Clears the screen and redraws the full departures board */
+/* Clears the screen and redraws the full TTC-style departures board */
 static void display_board(void)
 {
-    /* Clear screen, cursor home, hide cursor, set black background */
+    /* Clear screen, cursor home, hide cursor, force black background */
     printf("\033[2J\033[H\033[?25l" BG_BLK);
 
     time_t    now = time(NULL);
     struct tm *t  = localtime(&now);
+    static const char *days[] = {
+        "Sunday","Monday","Tuesday","Wednesday",
+        "Thursday","Friday","Saturday"
+    };
 
-    /* Pre-compute next departure info for every route and build a
-       sorted display order (ascending by wait, no-service last).      */
+    /* ── Pre-compute departures and sort ascending by wait time ──── */
     int wait[MAX_ROUTES], dep_h[MAX_ROUTES], dep_m[MAX_ROUTES];
     int order[MAX_ROUTES];
 
     for (int i = 0; i < num_routes; i++) {
         order[i] = i;
         wait[i]  = next_departure(&routes[i], &dep_h[i], &dep_m[i]);
-        if (wait[i] < 0)
-            wait[i] = 99999;   /* push "no service" entries to the bottom */
+        if (wait[i] < 0) wait[i] = 99999;  /* no-service → bottom */
     }
 
-    /* Insertion sort order[] ascending by wait[] */
+    /* Insertion sort by wait */
     for (int i = 1; i < num_routes; i++) {
-        int tmp = order[i];
-        int j   = i - 1;
+        int tmp = order[i], j = i - 1;
         while (j >= 0 && wait[order[j]] > wait[tmp]) {
             order[j + 1] = order[j];
             j--;
@@ -220,120 +217,121 @@ static void display_board(void)
         order[j + 1] = tmp;
     }
 
-    /* ── Header ──────────────────────────────────────────────────── */
-    printf(BOLD FG_CYN);
+    /* ── Top border ─────────────────────────────────────────────── */
+    printf(FG_RED BOLD);
     print_rule("╔", "╦", "╗", "═");
     printf(RST);
 
-    /* "Departures | Departs" on left, HH:MM:SS clock on right */
+    /* ── Header: "TTC | Departures" left  +  live clock right ───── */
     {
-        const char *label = "  Departures | Departs";
-        char clock[16];
-        snprintf(clock, sizeof(clock), "%02d:%02d:%02d  ",
-                 t->tm_hour, t->tm_min, t->tm_sec);
-        int gap = W_INNER - (int)strlen(label) - (int)strlen(clock);
+        /* The header spans the full inner width (W_INNER+2 content chars
+           between the outer ║ borders).                              */
+        const char *label  = "  TTC | Departures | Departs";
+        char        clock[24];
+        snprintf(clock, sizeof(clock), "%s  %02d:%02d:%02d  ",
+                 days[t->tm_wday], t->tm_hour, t->tm_min, t->tm_sec);
+
+        int llen = (int)strlen(label);
+        int clen = (int)strlen(clock);
+        int gap  = W_INNER - llen - clen;
         if (gap < 1) gap = 1;
-        printf("║" BOLD FG_WHT "%s" RST
-                 "%*s"
-               BOLD FG_YLW "%s" RST
-               BOLD FG_CYN "║\n" RST,
+
+        printf("║"
+               BOLD FG_RED  "%s" RST
+               BG_BLK "%*s"
+               BOLD FG_AMB  "%s" RST
+               "║\n",
                label, gap, "", clock);
     }
 
-    /* ── Column headers ──────────────────────────────────────────── */
+    /* ── Column header separator ─────────────────────────────────── */
     printf(FG_DIM);
     print_rule("╠", "╬", "╣", "═");
     printf(RST);
 
-    printf("║" BOLD FG_WHT " %-*s" RST
-           "║" BOLD FG_WHT " %-*s" RST
-           "║" BOLD FG_WHT " %-*s" RST
-           "║\n",
-           W_TIME - 1, "Scheduled",
-           W_DEST - 1, "To",
-           W_STAT - 1, "Status");
+    /* Column headers – dim/muted, matching the reference image */
+    printf("║" FG_DIM " %-*s" RST
+           "║" FG_DIM " %-*s" RST
+           "║" FG_DIM " %-*s" RST "║\n",
+           W_SCHED - 1, "Scheduled",
+           W_DEST  - 1, "To",
+           W_COUNT - 1, "Arriving In");
 
     print_dots();
 
     /* ── Data rows ───────────────────────────────────────────────── */
-    if (num_routes == 0) {
-        print_centred(FG_RED, "  No routes loaded.  ");
-    }
-
     for (int i = 0; i < num_routes; i++) {
         int idx = order[i];
         int w   = wait[idx];
         int dh  = dep_h[idx];
         int dm  = dep_m[idx];
 
-        /* Build the time string and destination string */
-        char time_str[16], dest_str[128];
+        /* ---- Scheduled time cell ---- */
+        char sched[16];
+        if (w >= 99999)
+            snprintf(sched, sizeof(sched), "   --:--  ");
+        else
+            snprintf(sched, sizeof(sched), "   %02d:%02d  ", dh, dm);
 
-        if (w >= 99999) {
-            snprintf(time_str, sizeof(time_str), "  --:--");
-        } else {
-            snprintf(time_str, sizeof(time_str), "  %02d:%02d", dh, dm);
+        /* Time colour: green if very close, amber otherwise */
+        const char *time_col = (w <= 2 && w >= 0) ? BOLD FG_GRN
+                                                    : BOLD FG_WHT;
+
+        printf("║%s%-*s" RST, time_col, W_SCHED, sched);
+
+        /* ---- Destination cell: [RED BADGE route#] name ---- */
+        {
+            /* Badge text: " 501 "  (space + number + space) */
+            char badge[MAX_NUM_LEN + 4];
+            snprintf(badge, sizeof(badge), " %s ", routes[idx].number);
+            int blen = (int)strlen(badge);
+
+            /* Visual content of this cell = 1 + blen + 1 + name_padded
+               = 1 + blen + (W_DEST - blen - 1)  = W_DEST  ✓          */
+            int name_col_w = W_DEST - blen - 1;
+
+            printf("║"
+                   " "                          /* 1 leading space */
+                   BG_RED FG_WHT "%s" RST       /* coloured badge  */
+                   FG_WHT " %-*s" RST,          /* space + name    */
+                   badge,
+                   name_col_w > 0 ? name_col_w : 0,
+                   routes[idx].name);
         }
 
-        snprintf(dest_str, sizeof(dest_str), " %s  %s",
-                 routes[idx].number, routes[idx].name);
+        /* ---- Arriving-In countdown cell ---- */
+        {
+            char buf[32];
+            const char *cnt_col;
 
-        /* Pick row colour and status label by proximity */
-        const char *time_col, *dest_col, *stat_col, *status;
+            if (w >= 99999) {
+                snprintf(buf, sizeof(buf), " No service");
+                cnt_col = FG_DIM;
+            } else if (w == 0) {
+                snprintf(buf, sizeof(buf), " Boarding now");
+                cnt_col = BOLD BLINK FG_GRN;
+            } else if (w == 1) {
+                snprintf(buf, sizeof(buf), " Arriving in 1 min");
+                cnt_col = BOLD FG_GRN;
+            } else {
+                snprintf(buf, sizeof(buf), " Arriving in %d mins", w);
+                cnt_col = (w <= 5) ? BOLD FG_GRN : FG_WHT;
+            }
 
-        /* status_buf holds the countdown string built per-row */
-        char status_buf[32];
-
-        if (w >= 99999) {
-            time_col = FG_DIM;
-            dest_col = FG_DIM;
-            stat_col = FG_DIM;
-            snprintf(status_buf, sizeof(status_buf), " No service");
-            status = status_buf;
-        } else if (w == 0) {
-            time_col = BOLD BLINK FG_GRN;
-            dest_col = BOLD FG_WHT;
-            stat_col = BOLD FG_GRN;
-            snprintf(status_buf, sizeof(status_buf), " Boarding now");
-            status = status_buf;
-        } else if (w == 1) {
-            time_col = BOLD FG_GRN;
-            dest_col = BOLD FG_WHT;
-            stat_col = BOLD FG_GRN;
-            snprintf(status_buf, sizeof(status_buf), " Arriving in 1 min");
-            status = status_buf;
-        } else if (w <= 5) {
-            time_col = BOLD FG_YLW;
-            dest_col = FG_WHT;
-            stat_col = FG_YLW;
-            snprintf(status_buf, sizeof(status_buf), " Arriving in %d mins", w);
-            status = status_buf;
-        } else {
-            time_col = BOLD FG_WHT;
-            dest_col = FG_WHT;
-            stat_col = FG_DIM;
-            snprintf(status_buf, sizeof(status_buf), " Arriving in %d mins", w);
-            status = status_buf;
+            printf("║%s%-*s" RST "║\n", cnt_col, W_COUNT, buf);
         }
-
-        /* Time cell */
-        printf("║%s%-*s" RST, time_col, W_TIME, time_str);
-        /* Destination cell */
-        printf("║%s%-*s" RST, dest_col, W_DEST, dest_str);
-        /* Status cell */
-        printf("║%s%-*s" RST, stat_col, W_STAT, status);
-        printf("║\n");
 
         /* Dotted divider between rows (not after the last one) */
         if (i < num_routes - 1)
             print_dots();
     }
 
-    /* ── Footer ──────────────────────────────────────────────────── */
-    printf(BOLD FG_CYN);
+    /* ── Bottom border ───────────────────────────────────────────── */
+    printf(FG_RED BOLD);
     print_rule("╚", "╩", "╝", "═");
     printf(RST);
 
+    /* Footer hint */
     {
         const char *hint = "Press Ctrl+C to exit";
         int pad = (W_FULL - (int)strlen(hint)) / 2;
@@ -343,7 +341,7 @@ static void display_board(void)
     fflush(stdout);
 }
 
-/* ── Entry point ──────────────────────────────────────────────────────── */
+/* ── Entry point ─────────────────────────────────────────────────────── */
 int main(int argc, char *argv[])
 {
     const char *filename = "routes.txt";
@@ -361,7 +359,7 @@ int main(int argc, char *argv[])
            loaded, filename);
     sleep(1);
 
-    /* Refresh every second so the clock stays live */
+    /* Refresh every second – clock ticks live, countdown steps each minute */
     while (1) {
         display_board();
         sleep(1);
