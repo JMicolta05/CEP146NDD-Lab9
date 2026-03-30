@@ -32,7 +32,7 @@
  */
 #define W_TIME  12
 #define W_DEST  36
-#define W_STAT  15
+#define W_STAT  22
 #define W_INNER (W_TIME + W_DEST + W_STAT + 2)   /* 65 – separators only */
 #define W_FULL  (W_INNER + 2)                     /* 67 – outer borders  */
 
@@ -281,31 +281,39 @@ static void display_board(void)
         /* Pick row colour and status label by proximity */
         const char *time_col, *dest_col, *stat_col, *status;
 
+        /* status_buf holds the countdown string built per-row */
+        char status_buf[32];
+
         if (w >= 99999) {
             time_col = FG_DIM;
             dest_col = FG_DIM;
             stat_col = FG_DIM;
-            status   = " NO SERVICE";
+            snprintf(status_buf, sizeof(status_buf), " No service");
+            status = status_buf;
         } else if (w == 0) {
             time_col = BOLD BLINK FG_GRN;
             dest_col = BOLD FG_WHT;
             stat_col = BOLD FG_GRN;
-            status   = " BOARDING";
-        } else if (w <= 2) {
+            snprintf(status_buf, sizeof(status_buf), " Boarding now");
+            status = status_buf;
+        } else if (w == 1) {
             time_col = BOLD FG_GRN;
             dest_col = BOLD FG_WHT;
             stat_col = BOLD FG_GRN;
-            status   = " ARRIVING";
+            snprintf(status_buf, sizeof(status_buf), " Arriving in 1 min");
+            status = status_buf;
         } else if (w <= 5) {
             time_col = BOLD FG_YLW;
             dest_col = FG_WHT;
             stat_col = FG_YLW;
-            status   = " ON TIME";
+            snprintf(status_buf, sizeof(status_buf), " Arriving in %d mins", w);
+            status = status_buf;
         } else {
             time_col = BOLD FG_WHT;
             dest_col = FG_WHT;
             stat_col = FG_DIM;
-            status   = " ON TIME";
+            snprintf(status_buf, sizeof(status_buf), " Arriving in %d mins", w);
+            status = status_buf;
         }
 
         /* Time cell */
